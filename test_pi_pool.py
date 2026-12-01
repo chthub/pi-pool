@@ -38,10 +38,11 @@ class PoolCase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         root = self.tmp.name
-        # legacy format (directory strings + last_resort) via normalize_config: main gets priority 90, the rest 50
+        # main gets priority 90, the rest the default 50
         self.cfg = pi_pool.normalize_config(
-            {"accounts": {n: os.path.join(root, f"agent-{n}") for n in QUOTA},
-             "low_pct": 5, "quota_ttl_s": 120, "last_resort": ["main"],
+            {"accounts": {n: {"dir": os.path.join(root, f"agent-{n}"), **({"priority": 90} if n == "main" else {})}
+                          for n in QUOTA},
+             "low_pct": 5, "quota_ttl_s": 120,
              "base_dir": os.path.join(root, "agent-base")})
         self.cfg["from_file"] = True
         self.quota = {"fetched_at": time.time(), "error": None, "accounts": dict(QUOTA)}
@@ -234,16 +235,17 @@ class QuotaParseTest(unittest.TestCase):
 
 
 class ConfigTest(unittest.TestCase):
-    def test_legacy_strings_and_last_resort(self):
-        cfg = pi_pool.normalize_config({"accounts": {"main": "~/.pi/agent", "alpha": "~/.pi/agent-alpha"},
-                                        "last_resort": ["main"], "low_pct": 7})
+    def test_defaults_filled_in(self):
+        cfg = pi_pool.normalize_config({"accounts": {"main": {"dir": "~/.pi/agent", "priority": 90},
+                                                     "alpha": {"dir": "~/.pi/agent-alpha"}}, "low_pct": 7})
         self.assertEqual(cfg["accounts"]["main"], {"dir": "~/.pi/agent", "priority": 90, "enabled": True})
         self.assertEqual(cfg["accounts"]["alpha"]["priority"], 50)
         self.assertEqual(cfg["low_pct"], 7)
         self.assertEqual(cfg["base_dir"], "~/.pi/agent")
 
     def test_invalid_entries_rejected(self):
-        for bad in ({"accounts": {"x": {"priority": 1}}}, {"accounts": {"a b": "/x"}},
+        for bad in ({"accounts": {"x": {"priority": 1}}}, {"accounts": {"a b": {"dir": "/x"}}},
+                    {"accounts": {"x": "/x"}},
                     {"accounts": {"x": {"dir": "/x", "priority": "1"}}},
                     {"accounts": {"x": {"dir": "/x", "enabled": "yes"}}}, {"low_pct": "5"}):
             with self.assertRaises(SystemExit):

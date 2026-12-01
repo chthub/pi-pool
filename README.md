@@ -89,7 +89,6 @@ See `pi-pool --help` for details.
 - `account add` and `account login` run `pi auth login <provider> --no-browser` (device code), so you have to complete them yourself in a terminal. The account is written to the configuration only after `pi auth check` reports ready.
 - `account remove` only removes the account from the configuration. Its directory and credentials are kept.
 - If there is no configuration file and `~/.pi/agent` exists, that directory is used as the only account, named `main`.
-- The older format is still read: `"accounts": {"main": "~/.pi/agent"}` plus `"last_resort": [...]`. Accounts listed in `last_resort` get priority 90 and all others get 50.
 
 ## How an account is chosen
 

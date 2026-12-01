@@ -47,7 +47,7 @@ async-bash), pi-pool does not exit: it waits until the jobs finish, their result
 the conversation, and the woken agent is done. steer/followup still work while waiting;
 abort shuts pi down and cancels the jobs. There is no overall time limit.
 
-Account order: lower priority first (default 50; legacy last_resort maps to 90); within
+Account order: lower priority first (default 50); within
 a priority, the session's last account first (prompt cache), then tier, running
 sessions, and remaining quota. Tiers (threshold low_pct, default 5%):
   ok       every window has at least the threshold left; takes large tasks
@@ -108,7 +108,6 @@ CALLER_VARS = {"claude": "CLAUDE_CODE_SESSION_ID", "pi": "PI_SESSION_ID",
 DEFAULT_BASE_DIR = "~/.pi/agent"  # pi's default directory; new accounts link settings, extensions and skills from here
 DEFAULT_PROVIDER = "openai-codex"
 DEFAULT_PRIORITY = 50            # lower numbers are used first
-LAST_RESORT_PRIORITY = 90        # priority given to accounts listed in the legacy last_resort
 DEFAULT_LOW_PCT = 5
 DEFAULT_QUOTA_TTL = 120          # seconds; quota cache lifetime
 DEFAULT_AUTH_COOLDOWN = 7 * 24 * 3600  # seconds; an account with an expired login is skipped until re-login
@@ -154,10 +153,9 @@ def _number(user: dict[str, Any], key: str) -> Any:
 
 
 def normalize_config(user: dict[str, Any]) -> dict[str, Any]:
-    """Normalize the configuration file (or the legacy format) into one structure.
+    """Validate the configuration file and fill in defaults.
 
-    Account values may be a directory string (legacy) or {"dir", "priority", "enabled"}.
-    Accounts in the legacy last_resort get priority 90; all others default to 50.
+    Each account is {"dir", "priority", "enabled"}; priority defaults to 50 and enabled to true.
     """
     if not isinstance(user, dict):
         raise SystemExit(f"pi-pool: {CONFIG_PATH} must be a JSON object")
@@ -173,23 +171,18 @@ def normalize_config(user: dict[str, Any]) -> dict[str, Any]:
             if not isinstance(user[key], str) or not user[key]:
                 raise SystemExit(f"pi-pool: {key} must be a non-empty string")
             cfg[key] = user[key]
-    last = user.get("last_resort", [])
-    if not isinstance(last, list) or not all(isinstance(x, str) for x in last):
-        raise SystemExit("pi-pool: last_resort must be an array of account names")
     raw = user.get("accounts")
     if raw is None:
         raw = {}
     if not isinstance(raw, dict):
-        raise SystemExit("pi-pool: accounts must be an object of {name: directory or {dir, priority, enabled}}")
+        raise SystemExit("pi-pool: accounts must be an object of {name: {dir, priority, enabled}}")
     accounts: dict[str, dict[str, Any]] = {}
     for name, v in raw.items():
         if not re.fullmatch(r"[A-Za-z0-9_.-]+", name):
             raise SystemExit(f"pi-pool: account name {name!r} may only contain letters, digits, _ . -")
-        if isinstance(v, str):
-            v = {"dir": v}
         if not isinstance(v, dict) or not isinstance(v.get("dir"), str) or not v["dir"]:
             raise SystemExit(f"pi-pool: account {name} needs a dir (agent directory)")
-        prio = v.get("priority", LAST_RESORT_PRIORITY if name in last else DEFAULT_PRIORITY)
+        prio = v.get("priority", DEFAULT_PRIORITY)
         if not isinstance(prio, int) or isinstance(prio, bool):
             raise SystemExit(f"pi-pool: priority of account {name} must be an integer")
         enabled = v.get("enabled", True)
@@ -206,7 +199,7 @@ def load_config() -> dict[str, Any]:
             user = json.load(f)
     except FileNotFoundError:
         # No configuration: use pi's default directory, if present, as the only account "main"
-        present = {"main": DEFAULT_BASE_DIR} if os.path.isdir(os.path.expanduser(DEFAULT_BASE_DIR)) else {}
+        present = {"main": {"dir": DEFAULT_BASE_DIR}} if os.path.isdir(os.path.expanduser(DEFAULT_BASE_DIR)) else {}
         cfg = normalize_config({"accounts": present})
         cfg["from_file"] = False
         return cfg
@@ -286,7 +279,6 @@ def load_state() -> dict[str, Any]:
 # Quota endpoint of ChatGPT/Codex subscriptions; the same data as the codex CLI status line. Read-only; never refreshes credentials.
 WHAM_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
 JWT_AUTH_CLAIM = "https://api.openai.com/auth"
-CODEX_CLIENT_VERSION = "0.144.0"   # codex version reported in the UA; the backend uses it to judge the client
 AUTH_KEYS = ("openai-codex", "openai")
 
 
@@ -380,10 +372,9 @@ def query_account_quota(auth_path: str) -> dict[str, Any]:
     auth = as_dict(claims.get(JWT_AUTH_CLAIM))
     plan = auth.get("chatgpt_plan_type") if isinstance(auth.get("chatgpt_plan_type"), str) else None
     account_id = cred.get("accountId") or auth.get("chatgpt_account_id")
-    u = os.uname()
-    headers = {"Authorization": "Bearer " + cred["access"], "OpenAI-Beta": "responses=experimental",
-               "originator": "codex_cli_rs", "Accept": "application/json",
-               "User-Agent": f"codex_cli_rs/{CODEX_CLIENT_VERSION} ({u.sysname} {u.release}; {u.machine}) unknown"}
+    # The endpoint needs only the bearer token; it answers the same without a codex client identity.
+    headers = {"Authorization": "Bearer " + cred["access"], "Accept": "application/json",
+               "User-Agent": "pi-pool"}
     if isinstance(account_id, str) and account_id:
         headers["chatgpt-account-id"] = account_id
     try:

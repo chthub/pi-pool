@@ -90,3 +90,7 @@ pi-pool doctor                            # can this machine run it: pi, account
 - **No sandbox.** pi runs with the user's permissions, and its bash can do anything. The "Do not" section of the brief must list files that must not change and commands that must not run (submitting or cancelling jobs, deleting outputs, git push). Use a git worktree when isolation is needed.
 - pi's bash runs on the current machine and shares CPU and memory with this session. Keep heavy computation out of delegated tasks.
 - After an account switch, the first turn on the new account recomputes the whole context and costs more quota. pi-pool therefore keeps the previous account whenever it can.
+
+## 8. Improving pi-pool
+
+Whenever something about pi-pool gets in your way or could work better — a confusing message, a missing option, a wrong or unclear line in this skill, an error it failed to recognize, a step you had to work around — tell the user in your report: what happened, and the change you suggest. Do not edit pi-pool's source or this skill yourself unless the user asks.

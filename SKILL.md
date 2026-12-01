@@ -1,6 +1,6 @@
 ---
 name: pi-pool
-description: Let Claude Code delegate work to other models. Hands execution work through pi to another model (for example GPT on a ChatGPT/Codex subscription) as a subagent. pi-pool chooses accounts by priority and quota, and on quota exhaustion or an expired login it switches accounts and continues the same session — no manual account management. Read when the user asks to have GPT/pi/codex/another model do work, delegate to pi, use pi as a subagent, check pi account quota, or add or adjust pi accounts. Triggers: pi-pool, pi subagent, delegate to pi, let GPT do it, codex worker, gpt worker, pi account, add account, switch account, quota rotation, 派给 pi, 让 GPT 做, 让 codex 做, pi 子代理, pi 账号, 加账号, 换账号, 额度轮换.
+description: "Let Claude Code delegate work to other models. Hands execution work through pi to another model (for example GPT on a ChatGPT/Codex subscription) as a subagent. pi-pool chooses accounts by priority and quota, and on quota exhaustion or an expired login it switches accounts and continues the same session — no manual account management. Read when the user asks to have GPT/pi/codex/another model do work, delegate to pi, use pi as a subagent, check pi account quota, or add or adjust pi accounts. Triggers: pi-pool, pi subagent, delegate to pi, let GPT do it, codex worker, gpt worker, pi account, add account, switch account, quota rotation, 派给 pi, 让 GPT 做, 让 codex 做, pi 子代理, pi 账号, 加账号, 换账号, 额度轮换."
 ---
 
 # pi-pool: let Claude Code delegate work to other models

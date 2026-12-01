@@ -255,6 +255,30 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(again["accounts"], cfg["accounts"])
 
 
+class HelpTest(unittest.TestCase):
+    def run_main(self, argv):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = pi_pool.main(argv)
+        return code, out.getvalue()
+
+    def test_subcommand_help_prints_usage(self):
+        for argv in (["run", "--help"], ["steer", "-h"], ["account", "add", "--help"]):
+            code, out = self.run_main(argv)
+            self.assertEqual(code, 0, argv)
+            self.assertIn("pi-pool run (--prompt TEXT | --task-file FILE)", out, argv)
+
+    def test_help_after_separator_or_as_text_is_not_ours(self):
+        # after `--` the flag belongs to pi; as the value of --prompt it is task text
+        for argv in (["run", "--", "--help"], ["run", "--prompt", "--help", "--task-file", "x"]):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                code, out = self.run_main(argv)
+            self.assertEqual(code, 2, argv)
+            self.assertEqual(out, "", argv)
+            self.assertIn("exactly one of --prompt and --task-file", err.getvalue(), argv)
+
+
 class FailureDetectionTest(unittest.TestCase):
     def test_quota_error_detected(self):
         res = pi_pool.RunResult()

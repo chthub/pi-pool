@@ -1850,6 +1850,14 @@ def main(argv: list[str]) -> int:
         print(__doc__)
         return 0
     cmd, args = argv[0], argv[1:]
+    # `pi-pool run --help` and friends: one help text covers every command. Arguments after
+    # `--` belong to pi and are left alone.
+    own = args[:args.index("--")] if "--" in args else args
+    # a help flag that is the value of a text option (--prompt "--help") is task text, not a request
+    if any(a in ("-h", "--help") and (i == 0 or own[i - 1] not in ("--prompt", "--task-file", "--file"))
+           for i, a in enumerate(own)):
+        print(__doc__)
+        return 0
     commands: dict[str, Callable[[dict[str, Any], list[str]], int]] = {
         "status": cmd_status, "pick": cmd_pick, "run": cmd_run, "show": cmd_show, "ls": cmd_ls,
         "account": cmd_account, "config": cmd_config, "doctor": cmd_doctor,

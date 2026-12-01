@@ -173,7 +173,6 @@ Exit codes: 0 success; 1 pi failed (for steer and friends: not delivered; for do
 - There is no sandbox. pi runs with your user's permissions. Use a git worktree when you need isolation.
 - Quota refusals are detected using a real error message (`Codex error: The usage limit has been reached`). Expired-login detection is based on common wording and has not been checked against a real error yet. If an error is not recognized, look at `errorMessage` in the run log and adjust `QUOTA_ERROR_RE` / `AUTH_ERROR_RE`.
 - `/wham/usage` is not a public API, so its fields may change. Parsing tolerates missing or malformed fields; an account whose quota cannot be read is treated as unknown.
-- Used with pi 1.5.0 and 1.6.0.
 
 ## Tests
 

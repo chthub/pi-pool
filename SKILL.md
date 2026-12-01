@@ -22,22 +22,23 @@ pi-pool run --prompt "short question" --size small -- --tools read,grep,find,ls 
 pi-pool run --session <ID prefix> --prompt "Acceptance command X failed, output: … please fix"
 ```
 
+- Every run prints `[pi-pool] session=<ID>` as its first stderr line and again in the final summary. That ID (a unique prefix is enough) is what `--session`, `steer`, `followup`, `abort` and `show` take; `pi-pool ls` lists recent ones.
 - Leave accounts alone: without `--account`, pi-pool picks by priority, quota, and running sessions, and on refusal switches accounts and continues the same session. Add `--account NAME` only when the user names an account.
 - `--size`: use `small` for one question, one file, or a few turns (it prefers accounts that are nearly out of quota); otherwise leave the default, `large`. If unsure, omit it.
 - Write the brief to this session's scratchpad. The template is `assets/task_template.md` in this directory. pi cannot see this conversation, so give it the full background.
 - `--cwd` decides which AGENTS.md files pi reads. Cite project rules by location rather than copying them. A resumed session automatically returns to its first directory.
-- pi loads the user's extensions and skills by default. For read-only tasks add `-- --tools read,grep,find,ls`.
+- pi loads the user's extensions and skills by default. For read-only tasks add `-- --tools read,grep,find,ls`. Arguments after `--` apply to that run only: repeat them on every `--session` run that must stay read-only.
 - Model choice: for writing code, searching, and analysis, use the account's default model and add no flags. For planning decisions and reasoning on complex tasks, add `-- --model openai-codex/gpt-6.2-astra --thinking high`; do not use it for ordinary implementation.
-- Start tasks expected to take more than about 5 minutes with Bash `run_in_background`. You will be notified when they finish; do not poll.
+- Start `pi-pool run` with Bash `run_in_background`. You are notified when it exits; do not poll. A foreground Bash call that hits its timeout kills pi-pool and pi mid-task. Foreground is fine only for a `--size small` question you expect back within a minute or two.
 - Independent tasks can run at the same time. Each one is its own session, and pi-pool spreads them across accounts. Never let two pi runs edit the same files.
 - Read first, then act: when a fix or implementation follows a review, investigation, or diagnosis, continue the original session with `run --session <original>` rather than starting a new one that rereads the same files. Say at the top of the brief whether the earlier restrictions (for example read-only) still apply.
 
 ## 3. While it runs
 
-- Do not watch the run. Normally the background output gets one progress line per turn. Look only when one of these lines appears:
+- Do not watch the run; wait for the exit notification. The background output gets one progress line per turn, and nothing notifies you about individual lines. If the run has taken much longer than the task should, read the tail of the output once and look for these lines:
   - `no events for …; tool X has been running for …`: the run may be stuck.
   - `warning: N tool calls failed in a row`.
-  - `background jobs: …` or `pi stopped; waiting for background jobs before finishing`: pi is waiting for a command it moved to the background (for example a cluster job). This is normal. pi-pool will not exit, and there is no overall time limit.
+  - `background jobs: …` or `pi stopped; waiting for background jobs before finishing`: pi is waiting for a command it moved to the background (for example a long test run, or a wait on a cluster job that was already submitted). This is normal. pi-pool will not exit, and there is no overall time limit.
 - To change direction or add information, use `steer`/`followup`; do not kill the process:
   ```bash
   pi-pool steer <ID prefix> "Do X instead…"          # delivered after the current tool call
@@ -52,7 +53,7 @@ pi-pool run --session <ID prefix> --prompt "Acceptance command X failed, output:
 
 From the stdout summary, read only: the account path (for example `acct1(quota) → acct2`; `(quota)` and `(login)` mark the account that was refused), exit, stop, turns, time, tool-call counts, time spent waiting for background jobs, the log path, and then the final answer after `---`. The raw event stream is at the log path; open it only for debugging.
 
-Exit codes: 0 success; 1 pi failed (see the error in the summary); 2 bad arguments; 75 no usable account.
+Exit codes of `pi-pool run`: 0 success; 1 pi failed, or the run ended with `stop=error` or `stop=aborted` (see the error in the summary); 2 bad arguments; 75 no usable account. The `exit=` field in the summary is the pi process's own return code, which can be 0 when pi-pool exits 1.
 
 - Exit code 75: tell the user what `pi-pool status` shows. Do not quietly take over a large task yourself.
 - If the summary or stderr says `login expired; run pi-pool account login NAME`, pi-pool has already switched accounts and continued. Ask the user to run `! pi-pool account login NAME` in their terminal; device-code login needs the user.
@@ -67,7 +68,9 @@ pi's final answer is only a lead.
 - If it does not pass, follow up with `--session` and paste the failing command and its output verbatim. If two or three rounds do not fix it, take over.
 - When reporting to the user, say which parts pi did, which account it used, and what you verified yourself.
 
-## 6. Accounts (only when the user asks)
+## 6. Accounts
+
+`status`, `account list` and `doctor` only read; run them whenever you need them. Change accounts (`add`, `set`, `login`) only when the user asks.
 
 ```bash
 pi-pool status                            # priority, 5h/7d remaining, tier, running sessions per account

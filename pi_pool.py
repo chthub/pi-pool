@@ -1152,6 +1152,9 @@ def fmt_dur(seconds: float) -> str:
     return f"{seconds // 3600}h{seconds % 3600 // 60:02d}m"
 
 
+NEW_SESSION_NOTE = "creating a new session with that id"
+
+
 def run_pi(cfg: dict[str, Any], account: str, session: str, cwd: str, pi_args: list[str],
            message: str, err_path: str, progress: bool = True) -> RunResult:
     """Run pi once. pi's stderr and any non-JSON stdout go to err_path, which is created only if there is output."""
@@ -1183,6 +1186,8 @@ def run_pi(cfg: dict[str, Any], account: str, session: str, cwd: str, pi_args: l
         assert proc.stderr is not None
         for raw in proc.stderr:
             line = raw.decode("utf-8", "replace")
+            if NEW_SESSION_NOTE in line:  # pi says this on every new session, since pi-pool picks the ID
+                continue
             keep(line)
             stderr_lines.append(line.rstrip("\n"))
             del stderr_lines[:-30]

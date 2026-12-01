@@ -58,7 +58,7 @@ pi-pool run (--prompt TEXT | --task-file FILE) [--account auto|NAME] [--size lar
 pi-pool steer SESSION (TEXT | --file FILE) [--now] [--wait S]
 pi-pool followup SESSION (TEXT | --file FILE) [--wait S]
 pi-pool abort SESSION
-pi-pool show SESSION
+pi-pool show SESSION [--trace [N|all]]
 pi-pool ls [N]
 
 pi-pool status [--json] [--refresh]
@@ -151,6 +151,7 @@ pi runs as `pi --mode rpc`, and tasks reach it as `prompt` commands on stdin. `s
 - A message that arrives just after a run ends, while pi is still up, is sent as a new prompt. While shutting down, pi-pool also calls `clear_queue` to recover queued messages pi never delivered, and starts a new run with them.
 - Messages not yet delivered when a quota refusal triggers an account switch stay in the inbox. The run on the next account forwards them.
 - Extension dialogs (select/confirm/input/editor) are always answered with `cancelled`, as if there were no UI.
+- `pi-pool show SESSION` reads pi's session file and prints totals (turns, tokens, tool-call counts, failed calls) and the last answer. With `--trace [N|all]` it also prints the last N steps (default 40), one line each: tool calls with their command or path, duration and failures, the calls inside a `codemode` script, background job results, messages pi received, and what pi said. It works on a running session too.
 - Each session is recorded in `state.json` when its run starts (pid, host, account). A killed run can therefore still be resumed with `--session`.
 - While a session runs, its record also holds the background-job status reported by pi-async-bash and, once pi has stopped and only the jobs are left, since when pi-pool has been waiting. `pi-pool ls` and `pi-pool show` print this, so the caller can tell a run that waits on a background command from one that is stuck. Background jobs killed at exit are kept in `runs[].bg_killed`.
 - Each run records the caller's session ID in `runs[].caller`, taken from whichever of `CLAUDE_CODE_SESSION_ID`, `PI_SESSION_ID` and `CODEX_THREAD_ID` is set. This lets you trace a child session back to its parent. These variables are removed from the environment of the child pi.

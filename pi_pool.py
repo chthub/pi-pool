@@ -16,8 +16,11 @@ Tasks:
                               deliver after pi finishes what it is doing
   pi-pool abort SESSION       stop a running session (while waiting for background
                               jobs: shut pi down, which cancels them)
-  pi-pool show SESSION        runs, last answer, and for a running session whether it is
-                              waiting for background jobs (an ID prefix is enough)
+  pi-pool show SESSION [--trace [N|all]]
+                              runs, totals, last answer, and for a running session whether it
+                              is waiting for background jobs (an ID prefix is enough).
+                              --trace adds the last N steps (default 40): each tool call with
+                              its command or path, time taken and failures, and what pi said
   pi-pool ls [N]              the N most recent sessions (default 10)
 
 Accounts:
@@ -73,6 +76,7 @@ Exit codes: 0 success; 1 pi failed (steer etc.: not delivered; doctor: FAIL item
 from __future__ import annotations
 
 import base64
+import calendar
 import contextlib
 import fcntl
 import http.client
@@ -619,6 +623,116 @@ def last_answer(sid: str) -> str:
                     if isinstance(msg, dict) and msg.get("role") == "assistant":
                         text = assistant_text(msg) or text
     return text
+
+
+def one_line(text: Any, limit: int) -> str:
+    text = " ".join(str(text).split())
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def call_preview(args: Any, limit: int = 160) -> str:
+    """The part of a tool call's arguments that says what it did: the command, path or pattern."""
+    if isinstance(args, str):
+        with contextlib.suppress(ValueError):
+            args = json.loads(args)
+    if isinstance(args, dict):
+        parts = [str(args[k]) for k in ("command", "path", "file_path", "pattern", "query") if args.get(k)]
+        if args.get("background"):
+            parts.append("[background]")
+        if parts:
+            return one_line(" ".join(parts), limit)
+        args = {k: v for k, v in args.items() if k != "code"}
+    return one_line(json.dumps(args, ensure_ascii=False) if args else "", limit)
+
+
+def result_text(msg: dict[str, Any]) -> str:
+    content = msg.get("content")
+    if isinstance(content, str):
+        return content
+    return " ".join(b.get("text", "") for b in content or [] if isinstance(b, dict) and b.get("type") == "text")
+
+
+def session_trace(sid: str) -> tuple[list[str], dict[str, Any]]:
+    """Read pi's session file into one line per step, plus totals.
+
+    Steps: each tool call (with the calls nested in a codemode script), what the model said, messages it
+    received, and background job results. Failed calls carry the start of their error text.
+    """
+    lines: list[str] = []
+    stats: dict[str, Any] = {"turns": 0, "tools": Counter(), "failed": 0, "usage": Counter()}
+    path = session_file(sid)
+    if not path:
+        return lines, stats
+    calls: dict[str, Any] = {}  # toolCallId -> arguments
+
+    def stamp(rec: dict[str, Any]) -> str:
+        ts = (rec.get("message") or {}).get("timestamp")
+        if not isinstance(ts, (int, float)):
+            try:  # the record's own timestamp is ISO 8601 in UTC
+                ts = calendar.timegm(time.strptime(str(rec.get("timestamp"))[:19], "%Y-%m-%dT%H:%M:%S")) * 1000
+            except ValueError:
+                return "--:--:--"
+        return time.strftime("%H:%M:%S", time.localtime(ts / 1000))
+
+    with open(path, encoding="utf-8") as f:
+        for raw in f:
+            try:
+                rec = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            if rec.get("type") == "custom_message" and rec.get("customType") == "async_bash_result":
+                d = rec.get("details") or {}
+                lines.append(f"{stamp(rec)} background {d.get('job_id')} {d.get('state')} exit={d.get('exit_code')}"
+                             f"  {one_line(d.get('command', ''), 120)}")
+                continue
+            msg = rec.get("message") if rec.get("type") == "message" else None
+            if not isinstance(msg, dict):
+                continue
+            role = msg.get("role")
+            if role == "user":
+                lines.append(f"{stamp(rec)} message to pi: {one_line(assistant_text(msg), 160)}")
+            elif role == "assistant":
+                stats["turns"] += 1
+                for k, v in (msg.get("usage") or {}).items():
+                    if isinstance(v, int) and not isinstance(v, bool):
+                        stats["usage"][k] += v
+                for b in msg.get("content") or []:
+                    if isinstance(b, dict) and b.get("type") == "toolCall":
+                        calls[str(b.get("id"))] = b.get("arguments")
+                text = assistant_text(msg)
+                if text:
+                    lines.append(f"{stamp(rec)} pi says: {one_line(text, 200)}")
+                if msg.get("stopReason") in ("error", "aborted"):
+                    lines.append(f"{stamp(rec)} stop={msg['stopReason']}"
+                                 + (f": {one_line(msg.get('errorMessage'), 200)}" if msg.get("errorMessage") else ""))
+            elif role == "toolResult":
+                name = str(msg.get("toolName"))
+                stats["tools"][name] += 1
+                failed = bool(msg.get("isError"))
+                stats["failed"] += failed
+                dur = msg.get("durationMs")
+                took = f"{dur / 1000:.1f}s" if isinstance(dur, (int, float)) else ""
+                nested = (msg.get("nestedCalls") or {}).get("calls") or []
+                lines.append(f"{stamp(rec)} {name}{' FAILED' if failed else ''} {took}  "
+                             + ("" if nested else call_preview(calls.pop(str(msg.get('toolCallId')), None)))
+                             + (f"  → {one_line(result_text(msg), 200)}" if failed else ""))
+                inner: list[list[Any]] = []  # [text, repeat count]; consecutive identical calls are merged
+                for c in nested:
+                    if not isinstance(c, dict):
+                        continue
+                    bad = c.get("status") not in (None, "ok")
+                    stats["tools"][f"{name}>{c.get('name')}"] += 1
+                    stats["failed"] += bad and not failed
+                    text = (f"{c.get('name')}{' FAILED' if bad else ''}  "
+                            f"{call_preview(c.get('arguments') or c.get('args'))}")
+                    if inner and inner[-1][0] == text:
+                        inner[-1][1] += 1
+                    else:
+                        inner.append([text, 1])
+                lines[-1] += "".join(f"\n           {t}" + (f"  (×{n})" if n > 1 else "") for t, n in inner)
+    return lines, stats
 
 
 def resolve_session(state: dict[str, Any], sid: str) -> str:
@@ -1500,8 +1614,9 @@ def print_summary(session: str, tried: list[dict[str, Any]], res: RunResult) -> 
 # --------------------------------------------------------------- viewing
 
 def cmd_show(cfg: dict[str, Any], args: list[str]) -> int:
-    if not args:
-        raise SystemExit("pi-pool show: a session ID is required")
+    trace = take_flag(args, "--trace")
+    if len(args) not in ((1, 2) if trace else (1,)) or (len(args) == 2 and args[1] != "all" and not args[1].isdigit()):
+        raise SystemExit("usage: pi-pool show SESSION [--trace [N|all]]")
     state = load_state()
     sid = resolve_session(state, args[0])
     rec = state["sessions"].get(sid)
@@ -1520,7 +1635,16 @@ def cmd_show(cfg: dict[str, Any], args: list[str]) -> int:
         print(f"  running on {run['account']} since {clock(run['since'])} (pid {run['pid']} on {run['host']})")
         # a pi-pool started before background status was recorded has no "bg" key at all
         print(f"  {bg_report(run) or ('no background jobs' if 'bg' in run else 'background jobs: not reported by this (older) pi-pool process')}")
+    steps, stats = session_trace(sid)
+    u = stats["usage"]
+    print(f"  {'so far' if running_here(run) else 'totals'}: turns={stats['turns']} tokens in={u['input']} out={u['output']} cacheRead={u['cacheRead']} tools "
+          + (",".join(f"{k}×{v}" for k, v in stats["tools"].most_common()) or "none")
+          + (f" ({stats['failed']} failed; see --trace)" if stats["failed"] else ""))
     print(f"session file: {session_file(sid) or '(none)'}")
+    if trace:
+        n = len(steps) if args[1:] == ["all"] else int(args[1]) if args[1:] else 40
+        print(f"--- steps ({min(n, len(steps))} of {len(steps)}, oldest first)")
+        print("\n".join(steps[-n:] if n else []))
     print("---")
     print(last_answer(sid) or "(no text answer in the session file)")
     return 0

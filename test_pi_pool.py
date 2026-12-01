@@ -434,6 +434,65 @@ class RunFilesTest(PoolCase):
         self.assertIn(path, shown.getvalue())
         self.assertTrue(shown.getvalue().rstrip().endswith("final answer"))
 
+    def test_show_trace_lists_steps_from_the_session_file(self):
+        self.assertEqual(self.run_pool("--cwd", self.tmp.name, "--prompt", "task")[0], 0)
+        sid = next(iter(self.state()["sessions"]))
+        os.makedirs(pi_pool.SESSION_DIR, exist_ok=True)
+
+        def call(cid, name, **args):
+            return {"type": "toolCall", "id": cid, "name": name, "arguments": args}
+
+        def result(cid, name, text="", **extra):
+            return {"type": "message", "message": {"role": "toolResult", "toolCallId": cid, "toolName": name,
+                                                   "isError": False, "durationMs": 1500,
+                                                   "content": [{"type": "text", "text": text}], **extra}}
+
+        nested = {"calls": [{"name": "bash", "status": "ok", "arguments": {"command": "sleep 50"}}] * 3
+                  + [{"name": "read", "status": "error", "arguments": {"path": "/missing"}}]}
+        records = [
+            {"type": "session", "id": sid, "cwd": self.tmp.name},
+            {"type": "message", "message": {"role": "user", "content": [{"type": "text", "text": "do it"}]}},
+            {"type": "message", "message": {
+                "role": "assistant", "stopReason": "toolUse", "usage": {"input": 10, "output": 2, "cacheRead": 5},
+                "content": [{"type": "text", "text": "starting"}, call("a", "bash", command="make test"),
+                            call("b", "edit", path="/x/y.py"), call("c", "codemode", code="..."),
+                            call("d", "bash", command="sleep 9", background=True)]}},
+            result("a", "bash", "2 tests failed", isError=True),
+            result("b", "edit"),
+            result("c", "codemode", nestedCalls=nested),
+            result("d", "bash"),
+            {"type": "custom_message", "customType": "async_bash_result", "timestamp": "2026-01-01T00:00:09.000Z",
+             "details": {"job_id": "bg-1", "state": "completed", "exit_code": 0, "command": "sleep 9"}},
+            {"type": "message", "message": {"role": "assistant", "stopReason": "stop",
+                                            "content": [{"type": "text", "text": "done"}]}},
+        ]
+        with open(os.path.join(pi_pool.SESSION_DIR, f"2026-01-01T00-00-00-000Z_{sid}.jsonl"), "w",
+                  encoding="utf-8") as f:
+            f.write("".join(json.dumps(r) + "\n" for r in records))
+
+        def show(*args):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(pi_pool.cmd_show(self.cfg, [sid, *args]), 0)
+            return out.getvalue()
+
+        plain = show()
+        self.assertIn("totals: turns=2 tokens in=10 out=2 cacheRead=5", plain)
+        self.assertIn("(2 failed; see --trace)", plain)
+        self.assertNotIn("make test", plain)
+        text = show("--trace")
+        self.assertIn("steps (8 of 8", text)
+        self.assertIn("bash FAILED 1.5s  make test  → 2 tests failed", text)
+        self.assertIn("edit 1.5s  /x/y.py", text)
+        self.assertIn("bash  sleep 50  (×3)", text)
+        self.assertIn("read FAILED  /missing", text)
+        self.assertIn("sleep 9 [background]", text)
+        self.assertIn("background bg-1 completed exit=0  sleep 9", text)
+        self.assertIn("pi says: starting", text)
+        self.assertIn("steps (2 of 8", show("--trace", "2"))
+        with self.assertRaises(SystemExit):
+            show("--trace", "x")
+
 
 class SessionResolveTest(PoolCase):
     def test_unknown_prefix_is_an_error(self):

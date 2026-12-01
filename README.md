@@ -152,6 +152,7 @@ pi runs as `pi --mode rpc`, and tasks reach it as `prompt` commands on stdin. `s
 - Messages not yet delivered when a quota refusal triggers an account switch stay in the inbox. The run on the next account forwards them.
 - Extension dialogs (select/confirm/input/editor) are always answered with `cancelled`, as if there were no UI.
 - Each session is recorded in `state.json` when its run starts (pid, host, account). A killed run can therefore still be resumed with `--session`.
+- While a session runs, its record also holds the background-job status reported by pi-async-bash and, once pi has stopped and only the jobs are left, since when pi-pool has been waiting. `pi-pool ls` and `pi-pool show` print this, so the caller can tell a run that waits on a background command from one that is stuck. Background jobs killed at exit are kept in `runs[].bg_killed`.
 - Each run records the caller's session ID in `runs[].caller`, taken from whichever of `CLAUDE_CODE_SESSION_ID`, `PI_SESSION_ID` and `CODEX_THREAD_ID` is set. This lets you trace a child session back to its parent. These variables are removed from the environment of the child pi.
 
 ## Output and data

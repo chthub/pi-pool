@@ -600,6 +600,27 @@ class BackgroundTest(PoolCase):
         self.assertNotIn("were killed", out)
         self.assertEqual(self.bg_log(), ["started", "done"])
         self.assertEqual(len(self.commands("prompt")), 1, "the wake-up comes from the extension, not a prompt from pi-pool")
+        self.assertIsNone(self.state()["sessions"].popitem()[1]["runs"][0]["bg_killed"])
+
+    def test_ls_and_show_report_the_wait(self):
+        os.environ["FAKE_PI_BG"] = "3"
+        t, box = self.run_in_thread("--prompt", "hi")
+
+        def waiting():
+            runs = [s.get("running") or {} for s in self.state()["sessions"].values()]
+            return bool(runs and runs[0].get("bg_wait_since"))
+
+        self.wait_for(waiting)
+        sid = next(iter(self.state()["sessions"]))
+        for cmd in (lambda: pi_pool.cmd_ls(self.cfg, []), lambda: pi_pool.cmd_show(self.cfg, [sid])):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                cmd()
+            self.assertIn("pi has stopped and is waiting for background jobs", out.getvalue())
+            self.assertIn("bg-0000abcd sleep 300", out.getvalue())
+        t.join(15)
+        self.assertEqual(box["result"][0], 0)
+        self.assertNotIn("running", self.state()["sessions"][sid])
         self.assertGreaterEqual(self.state()["sessions"].popitem()[1]["runs"][0]["bg_waited_s"], 0)
 
     def test_abort_while_waiting_kills_background(self):

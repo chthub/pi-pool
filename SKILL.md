@@ -35,7 +35,7 @@ pi-pool run --session <ID prefix> --prompt "Acceptance command X failed, output:
 
 ## 3. While it runs
 
-- Do not watch the run; wait for the exit notification. The background output gets one progress line per turn, and nothing notifies you about individual lines. If the run has taken much longer than the task should, read the tail of the output once and look for these lines:
+- Do not watch the run; wait for the exit notification. The background output gets one progress line per turn, and nothing notifies you about individual lines. If the run has taken much longer than the task should, first run `pi-pool show <ID>`: for a running session it says whether pi is still working or has stopped and is only waiting for a background command, which command, and for how long. A session that waits on background jobs is not stuck. Then, if you need more, read the tail of the output once and look for these lines:
   - `no events for …; tool X has been running for …`: the run may be stuck.
   - `warning: N tool calls failed in a row`.
   - `background jobs: …` or `pi stopped; waiting for background jobs before finishing`: pi is waiting for a command it moved to the background (for example a long test run, or a wait on a cluster job that was already submitted). This is normal. pi-pool will not exit, and there is no overall time limit.
@@ -47,7 +47,7 @@ pi-pool run --session <ID prefix> --prompt "Acceptance command X failed, output:
   pi-pool abort <ID prefix>                          # stops the run; while waiting, also kills background jobs
   ```
   For long messages, write them to a file and pass `--file`. A message counts as sent only when the command reports `delivered`. Exit code 1 means the run has ended; use `run --session` instead.
-- `pi-pool ls` lists recent sessions; running ones show as `running(account)`. `pi-pool show <ID>` shows the answer so far and the account used for each run.
+- `pi-pool ls` lists recent sessions; running ones show as `running(account)`, with a second line when the session has background jobs. `pi-pool show <ID>` shows the account used for each run, any error, background jobs killed at exit, the background-job state of a running session, and the answer so far.
 
 ## 4. Results
 

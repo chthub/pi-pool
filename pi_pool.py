@@ -16,7 +16,8 @@ Tasks:
                               deliver after pi finishes what it is doing
   pi-pool abort SESSION       stop a running session (while waiting for background
                               jobs: shut pi down, which cancels them)
-  pi-pool show SESSION        last answer and accounts used (an ID prefix is enough)
+  pi-pool show SESSION        runs, last answer, and for a running session whether it is
+                              waiting for background jobs (an ID prefix is enough)
   pi-pool ls [N]              the N most recent sessions (default 10)
 
 Accounts:
@@ -817,6 +818,7 @@ class PiRpc:
         self.seq = 0
         self.stop = threading.Event()
         self.bg_status: str | None = None          # background jobs currently reported by async-bash
+        self.bg_published: tuple[Any, ...] = (None, False)  # what state.json last got from publish_bg
         self.bg_at_close: str | None = None        # background jobs still pending when we decided to shut pi down
         self.last_event = time.time()
         self.last_warn = 0.0
@@ -902,6 +904,21 @@ class PiRpc:
         if self.waiting_bg:
             self.res.bg_waited_s += time.time() - self.wait_since
         self.waiting_bg = False
+        self.publish_bg()
+
+    def publish_bg(self) -> None:
+        """Put the background-job status into the session's running record, so ls and show can report it.
+
+        The caller holds self.lock. Written only on change (a handful of times per run)."""
+        now = (self.bg_status, self.waiting_bg)
+        if now == self.bg_published:
+            return
+        self.bg_published = now
+        with contextlib.suppress(OSError), locked_state() as st:
+            run = (st["sessions"].get(self.session) or {}).get("running")
+            if run and run.get("pid") == os.getpid():
+                run["bg"] = self.bg_status
+                run["bg_wait_since"] = int(self.wait_since) if self.waiting_bg else None
 
     def failed(self) -> bool:
         return run_failure(self.res) is not None
@@ -932,6 +949,7 @@ class PiRpc:
                         self.wait_since = time.time()
                         self.last_warn = time.time()
                         self.note(f"pi stopped; waiting for background jobs before finishing: {self.bg_status}")
+                        self.publish_bg()
                     return
             else:
                 # quota or login failure: put --now messages back in the inbox for the run on the next account
@@ -986,6 +1004,8 @@ class PiRpc:
                 self.note(f"background jobs: {text}")
             elif had:
                 self.note("all background jobs finished and their results reached the conversation")
+            if not self.finishing:
+                self.publish_bg()
             if not text and self.waiting_bg and not self.active and not self.finishing:
                 # usually a background result wakes the agent first (on_agent_start); if not, finish directly
                 self.finish()
@@ -1349,7 +1369,7 @@ def run_loop(cfg: dict[str, Any], session: str, cwd: str, message: str, pi_args:
                       "returncode": res.returncode,
                       "quota_error": failure[1][:300] if failure and failure[0] == "quota" else None,
                       "auth_error": failure[1][:300] if failure and failure[0] == "auth" else None,
-                      "bg_waited_s": round(res.bg_waited_s, 1),
+                      "bg_waited_s": round(res.bg_waited_s, 1), "bg_killed": res.bg_left,
                       "caller": caller})
         if not failure:
             with locked_state() as st:
@@ -1493,11 +1513,26 @@ def cmd_show(cfg: dict[str, Any], args: list[str]) -> int:
         print(f"  {clock(r['started'])} {r['account']:<5} {r['elapsed_s']:>5}s stop={r['stop']}"
               + (f"  quota: {r['quota_error'][:80]}" if r.get("quota_error") else "")
               + (f"  login expired: {r['auth_error'][:80]}" if r.get("auth_error") else "")
-              + (f"  error: {r['error'][:80]}" if r.get("error") and not (r.get("quota_error") or r.get("auth_error")) else ""))
+              + (f"  error: {r['error'][:80]}" if r.get("error") and not (r.get("quota_error") or r.get("auth_error")) else "")
+              + (f"  background jobs killed at exit: {r['bg_killed']}" if r.get("bg_killed") else ""))
+    run = rec.get("running")
+    if running_here(run):
+        print(f"  running on {run['account']} since {clock(run['since'])} (pid {run['pid']} on {run['host']})")
+        print(f"  {bg_report(run) or 'no background jobs'}")
     print(f"session file: {session_file(sid) or '(none)'}")
     print("---")
     print(last_answer(sid) or "(no text answer in the session file)")
     return 0
+
+
+def bg_report(run: dict[str, Any]) -> str | None:
+    """One line on the background jobs of a running session, or None if it has none."""
+    if not run.get("bg"):
+        return None
+    if run.get("bg_wait_since"):
+        return (f"pi has stopped and is waiting for background jobs "
+                f"(for {fmt_dur(time.time() - run['bg_wait_since'])}): {run['bg']}")
+    return f"pi is working; background jobs: {run['bg']}"
 
 
 def cmd_ls(cfg: dict[str, Any], args: list[str]) -> int:
@@ -1510,6 +1545,8 @@ def cmd_ls(cfg: dict[str, Any], args: list[str]) -> int:
                 else f"stop={rec.get('last_stop')}")
         print(f"{sid}  {clock(rec.get('updated'))}  {accounts:<12} "
               f"{stop}  {rec.get('task', '')[:60]}")
+        if running_here(rec.get("running")) and bg_report(rec["running"]):
+            print(f"    {bg_report(rec['running'])}")
     return 0
 
 

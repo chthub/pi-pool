@@ -1431,7 +1431,7 @@ def mark_running(session: str, cwd: str, message: str, account: str) -> None:
     with locked_state() as st:
         rec = st["sessions"].setdefault(session, new_record(cwd, message))
         rec["running"] = {"pid": os.getpid(), "host": socket.gethostname(), "account": account,
-                          "since": int(time.time())}
+                          "since": int(time.time()), "bg": None, "bg_wait_since": None}
         rec["updated"] = int(time.time())
 
 
@@ -1518,7 +1518,8 @@ def cmd_show(cfg: dict[str, Any], args: list[str]) -> int:
     run = rec.get("running")
     if running_here(run):
         print(f"  running on {run['account']} since {clock(run['since'])} (pid {run['pid']} on {run['host']})")
-        print(f"  {bg_report(run) or 'no background jobs'}")
+        # a pi-pool started before background status was recorded has no "bg" key at all
+        print(f"  {bg_report(run) or ('no background jobs' if 'bg' in run else 'background jobs: not reported by this (older) pi-pool process')}")
     print(f"session file: {session_file(sid) or '(none)'}")
     print("---")
     print(last_answer(sid) or "(no text answer in the session file)")

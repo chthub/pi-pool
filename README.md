@@ -156,11 +156,11 @@ pi runs as `pi --mode rpc`, and tasks reach it as `prompt` commands on stdin. `s
 
 ## Output and data
 
-- stdout: a summary (account path, exit, stop, turns, time, tokens, tool-call counts, injected messages, time spent waiting for background jobs, background jobs killed at exit, log path), then `---` and the final answer.
-- stderr: the session, account and log path at start, one progress line per turn, and the extra lines described above.
+- stdout: a summary (account path, exit, stop, turns, time, tokens, tool-call counts, injected messages, time spent waiting for background jobs, background jobs killed at exit, session file path, and the path of pi's stderr if it wrote any), then `---` and the final answer.
+- stderr: the session and account at start, one progress line per turn, and the extra lines described above.
 - `~/.pi/pool/` (set `PI_POOL_DIR` to move it):
   - `sessions/`: sessions;
-  - `logs/`: raw JSONL event stream and stderr of every run;
+  - `logs/`: pi's stderr and any stdout line that is not JSON, one `.stderr` file per run, written only when there is such output. The event stream is not stored: pi's session file already holds every message, tool call, tool result and error, and `pi-pool show` reads the last answer from it;
   - `inbox/`: messages waiting to be forwarded;
   - `quota.json`: quota cache;
   - `state.json`: session records, cooldowns, and expired logins.
@@ -170,7 +170,7 @@ Exit codes: 0 success; 1 pi failed (for steer and friends: not delivered; for do
 ## Limitations
 
 - There is no sandbox. pi runs with your user's permissions. Use a git worktree when you need isolation.
-- Quota refusals are detected using a real error message (`Codex error: The usage limit has been reached`). Expired-login detection is based on common wording and has not been checked against a real error yet. If an error is not recognized, look at `errorMessage` in the run log and adjust `QUOTA_ERROR_RE` / `AUTH_ERROR_RE`.
+- Quota refusals are detected using a real error message (`Codex error: The usage limit has been reached`). Expired-login detection is based on common wording and has not been checked against a real error yet. If an error is not recognized, look at `errorMessage` in the session file (or `pi-pool show`, which lists each run's error) and adjust `QUOTA_ERROR_RE` / `AUTH_ERROR_RE`.
 - `/wham/usage` is not a public API, so its fields may change. Parsing tolerates missing or malformed fields; an account whose quota cannot be read is treated as unknown.
 
 ## Tests

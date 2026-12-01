@@ -385,6 +385,56 @@ class RunTest(PoolCase):
             self.run_pool("--prompt", "hi", "--task-file", "/nonexistent")
 
 
+class RunFilesTest(PoolCase):
+    """What a run leaves on disk: no copy of the event stream; pi's stderr only when there is any."""
+
+    def test_event_stream_is_not_stored(self):
+        code, out, err = self.run_pool("--cwd", self.tmp.name, "--prompt", "task")
+        self.assertEqual(code, 0)
+        self.assertFalse(os.path.exists(pi_pool.LOG_DIR), "a run without stderr writes no log file")
+        self.assertNotIn("log=", out + err)
+        run = next(iter(self.state()["sessions"].values()))["runs"][0]
+        self.assertIsNone(run["stderr"])
+        self.assertNotIn("log", run)
+
+    def test_stderr_and_stray_stdout_are_kept(self):
+        with patch.dict(os.environ, {"FAKE_PI_STDERR": "pi warning"}):
+            code, out, _ = self.run_pool("--cwd", self.tmp.name, "--prompt", "task")
+        self.assertEqual(code, 0)
+        names = os.listdir(pi_pool.LOG_DIR)
+        self.assertEqual(len(names), 1)
+        self.assertTrue(names[0].endswith(".stderr"))
+        path = os.path.join(pi_pool.LOG_DIR, names[0])
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        self.assertIn("pi warning\n", text)
+        self.assertIn("[stdout] not json\n", text)
+        self.assertIn(path, out)
+
+    def test_show_reads_the_session_file(self):
+        self.assertEqual(self.run_pool("--cwd", self.tmp.name, "--prompt", "task")[0], 0)
+        sid = next(iter(self.state()["sessions"]))
+        os.makedirs(pi_pool.SESSION_DIR, exist_ok=True)
+        path = os.path.join(pi_pool.SESSION_DIR, f"2026-01-01T00-00-00-000Z_{sid}.jsonl")
+        records = [
+            {"type": "session", "id": sid, "cwd": self.tmp.name},
+            {"type": "message", "message": {"role": "user", "content": [{"type": "text", "text": "task"}]}},
+            {"type": "message", "message": {"role": "assistant", "stopReason": "toolUse",
+                                            "content": [{"type": "text", "text": "first"}]}},
+            {"type": "message", "message": {"role": "assistant", "stopReason": "stop",
+                                            "content": [{"type": "text", "text": "final answer"}]}},
+            {"type": "message", "message": {"role": "assistant", "stopReason": "error",
+                                            "errorMessage": "boom", "content": []}},
+        ]
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("".join(json.dumps(r) + "\n" for r in records))
+        shown = io.StringIO()
+        with contextlib.redirect_stdout(shown):
+            self.assertEqual(pi_pool.cmd_show(self.cfg, [sid[:8]]), 0)
+        self.assertIn(path, shown.getvalue())
+        self.assertTrue(shown.getvalue().rstrip().endswith("final answer"))
+
+
 class SessionResolveTest(PoolCase):
     def test_unknown_prefix_is_an_error(self):
         with self.assertRaises(SystemExit):

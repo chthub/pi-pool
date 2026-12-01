@@ -51,7 +51,7 @@ pi-pool run --session <ID prefix> --prompt "Acceptance command X failed, output:
 
 ## 4. Results
 
-From the stdout summary, read only: the account path (for example `acct1(quota) → acct2`; `(quota)` and `(login)` mark the account that was refused), exit, stop, turns, time, tool-call counts, time spent waiting for background jobs, the log path, and then the final answer after `---`. The raw event stream is at the log path; open it only for debugging.
+From the stdout summary, read only: the account path (for example `acct1(quota) → acct2`; `(quota)` and `(login)` mark the account that was refused), exit, stop, turns, time, tool-call counts, time spent waiting for background jobs, the session file path, and then the final answer after `---`. pi-pool keeps no copy of the event stream: the session file is pi's own record of the session (every message, tool call, tool result and error), and `pi-pool show <ID>` prints the last answer from it. Open the session file only for debugging. A `pi stderr (...)` line appears only when pi wrote to stderr, and gives the file that holds it.
 
 Exit codes of `pi-pool run`: 0 success; 1 pi failed, or the run ended with `stop=error` or `stop=aborted` (see the error in the summary); 2 bad arguments; 75 no usable account. The `exit=` field in the summary is the pi process's own return code, which can be 0 when pi-pool exits 1.
 

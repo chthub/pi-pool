@@ -60,7 +60,8 @@ Config: ~/.config/pi-pool/config.json (or $PI_POOL_CONFIG), for example
    "accounts": {"work": {"dir": "~/.pi/agent-work", "priority": 50},
                 "main": {"dir": "~/.pi/agent", "priority": 90, "enabled": true}}}
 Without a config file, ~/.pi/agent (if present) is the only account, "main".
-Runtime data: ~/.pi/pool/ (or $PI_POOL_DIR): sessions/, logs/ (raw JSONL per run),
+Runtime data: ~/.pi/pool/ (or $PI_POOL_DIR): sessions/ (pi's own session JSONL: every
+message, tool result and error), logs/ (pi's stderr, only for runs that wrote any),
 inbox/ (pending messages), quota.json (quota cache), state.json (sessions, cooldowns,
 expired logins).
 
@@ -233,7 +234,7 @@ def agent_dir(cfg: dict[str, Any], name: str) -> str:
 
 
 def ensure_dirs() -> None:
-    for d in (POOL_DIR, SESSION_DIR, LOG_DIR):
+    for d in (POOL_DIR, SESSION_DIR):
         os.makedirs(d, exist_ok=True)
 
 
@@ -593,6 +594,30 @@ def session_files(prefix: str) -> dict[str, str]:
         if isinstance(head, dict) and head.get("type") == "session" and head.get("id"):
             out[str(head["id"])] = str(head.get("cwd") or "")
     return out
+
+
+def session_file(sid: str) -> str | None:
+    """Path of pi's own session file (<timestamp>_<session ID>.jsonl): every message, tool result and error."""
+    try:
+        names = sorted(n for n in os.listdir(SESSION_DIR) if n.endswith(f"_{sid}.jsonl"))
+    except FileNotFoundError:
+        return None
+    return os.path.join(SESSION_DIR, names[-1]) if names else None
+
+
+def last_answer(sid: str) -> str:
+    """Text of the last assistant message that has any, read from pi's session file."""
+    path = session_file(sid)
+    text = ""
+    if path:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                with contextlib.suppress(ValueError):
+                    rec = json.loads(line)
+                    msg = rec.get("message") if isinstance(rec, dict) and rec.get("type") == "message" else None
+                    if isinstance(msg, dict) and msg.get("role") == "assistant":
+                        text = assistant_text(msg) or text
+    return text
 
 
 def resolve_session(state: dict[str, Any], sid: str) -> str:
@@ -1065,7 +1090,9 @@ class PiRpc:
 
     # ---- main loop
 
-    def run(self, message: str, log: Any) -> None:
+    def run(self, message: str, stray: Any) -> None:
+        """stray(line) receives stdout lines that are not JSON; the events themselves are not stored
+        (pi's session file already has the messages, tool results and errors)."""
         assert self.proc.stdout is not None
         with self.lock:
             self.start_run(message)
@@ -1076,11 +1103,10 @@ class PiRpc:
         try:
             # JSONL is split on LF only (pi docs: U+2028 and friends are not record boundaries)
             for raw in self.proc.stdout:
-                log.write(raw.decode("utf-8", "replace"))
-                log.flush()
                 try:
                     ev = json.loads(raw)
                 except ValueError:
+                    stray("[stdout] " + raw.decode("utf-8", "replace"))
                     continue
                 if not isinstance(ev, dict):
                     continue
@@ -1127,7 +1153,8 @@ def fmt_dur(seconds: float) -> str:
 
 
 def run_pi(cfg: dict[str, Any], account: str, session: str, cwd: str, pi_args: list[str],
-           message: str, log_path: str, progress: bool = True) -> RunResult:
+           message: str, err_path: str, progress: bool = True) -> RunResult:
+    """Run pi once. pi's stderr and any non-JSON stdout go to err_path, which is created only if there is output."""
     pi = os.environ.get("PI_POOL_PI") or shutil.which("pi")
     if not pi:
         raise SystemExit("pi-pool: pi not found on PATH")
@@ -1137,40 +1164,51 @@ def run_pi(cfg: dict[str, Any], account: str, session: str, cwd: str, pi_args: l
         env.pop(var, None)
     cmd = [pi, "--mode", "rpc", "--session-dir", SESSION_DIR, "--session-id", session, *pi_args]
     res = RunResult()
-    with open(log_path, "w", encoding="utf-8") as log, \
-            open(log_path + ".stderr", "w", encoding="utf-8") as err_log:
-        proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.PIPE,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        assert proc.stdout is not None and proc.stderr is not None
-        stderr_lines: list[str] = []
+    proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert proc.stdout is not None and proc.stderr is not None
+    stderr_lines: list[str] = []
+    err_lock = threading.Lock()
+    err_log: list[Any] = []  # the open file, once something was written
 
-        def drain_stderr() -> None:
-            assert proc.stderr is not None
-            for raw in proc.stderr:
-                line = raw.decode("utf-8", "replace")
-                err_log.write(line)
-                stderr_lines.append(line.rstrip("\n"))
-                del stderr_lines[:-30]
+    def keep(line: str) -> None:
+        with err_lock:
+            if not err_log:
+                os.makedirs(os.path.dirname(err_path), exist_ok=True)
+                err_log.append(open(err_path, "w", encoding="utf-8"))  # noqa: SIM115  closed in finally
+            err_log[0].write(line if line.endswith("\n") else line + "\n")
+            err_log[0].flush()
 
-        reader = threading.Thread(target=drain_stderr, daemon=True)
-        reader.start()
+    def drain_stderr() -> None:
+        assert proc.stderr is not None
+        for raw in proc.stderr:
+            line = raw.decode("utf-8", "replace")
+            keep(line)
+            stderr_lines.append(line.rstrip("\n"))
+            del stderr_lines[:-30]
+
+    reader = threading.Thread(target=drain_stderr, daemon=True)
+    reader.start()
+    try:
+        PiRpc(proc, session, res, progress, cfg.get("stall_warn_s", DEFAULT_STALL_WARN)).run(message, keep)
         try:
-            PiRpc(proc, session, res, progress, cfg.get("stall_warn_s", DEFAULT_STALL_WARN)).run(
-                message, log)
-            try:
-                res.returncode = proc.wait(timeout=60)
-            except subprocess.TimeoutExpired:
-                proc.terminate()
-                res.returncode = proc.wait(timeout=10)
-        except BaseException:
+            res.returncode = proc.wait(timeout=60)
+        except subprocess.TimeoutExpired:
             proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-            raise
+            res.returncode = proc.wait(timeout=10)
+    except BaseException:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        raise
+    finally:
         reader.join(timeout=5)
-        res.stderr_tail = stderr_lines
+        with err_lock:
+            if err_log:
+                err_log[0].close()
+    res.stderr_tail = stderr_lines
     return res
 
 
@@ -1293,14 +1331,15 @@ def run_loop(cfg: dict[str, Any], session: str, cwd: str, message: str, pi_args:
                 return 75
             account = ranked[0][0]
         stamp = time.strftime("%Y%m%d-%H%M%S")
-        log_path = os.path.join(LOG_DIR, f"{session}-{stamp}-{account}.jsonl")
-        print(f"[pi-pool] session={session} account={account} size={size} cwd={cwd}\n"
-              f"[pi-pool] log={log_path}", file=sys.stderr, flush=True)
-        mark_running(session, cwd, message, account, log_path)
+        err_path = os.path.join(LOG_DIR, f"{session}-{stamp}-{account}.stderr")
+        print(f"[pi-pool] session={session} account={account} size={size} cwd={cwd}",
+              file=sys.stderr, flush=True)
+        mark_running(session, cwd, message, account)
         started = time.time()
-        res = run_pi(cfg, account, session, cwd, pi_args, current_message, log_path)
+        res = run_pi(cfg, account, session, cwd, pi_args, current_message, err_path)
         failure = run_failure(res)
-        tried.append({"account": account, "log": log_path, "started": int(started),
+        tried.append({"account": account, "stderr": err_path if os.path.exists(err_path) else None,
+                      "error": res.error[:300] if res.error else None, "started": int(started),
                       "elapsed_s": int(time.time() - started), "stop": res.stop_reason,
                       "returncode": res.returncode,
                       "quota_error": failure[1][:300] if failure and failure[0] == "quota" else None,
@@ -1362,14 +1401,13 @@ def new_record(cwd: str, message: str) -> dict[str, Any]:
             "task": " ".join(message.split())[:120], "runs": []}
 
 
-def mark_running(session: str, cwd: str, message: str, account: str, log_path: str) -> None:
+def mark_running(session: str, cwd: str, message: str, account: str) -> None:
     """Record the session and the running process before starting, so --session and steer find it even if killed."""
     with locked_state() as st:
         rec = st["sessions"].setdefault(session, new_record(cwd, message))
         rec["running"] = {"pid": os.getpid(), "host": socket.gethostname(), "account": account,
-                          "since": int(time.time()), "log": log_path}
+                          "since": int(time.time())}
         rec["updated"] = int(time.time())
-        rec["last_log"] = log_path
 
 
 def clear_running(session: str) -> None:
@@ -1405,7 +1443,6 @@ def save_session(session: str, cwd: str, message: str, tried: list[dict[str, Any
             rec["last_account"] = account
         rec["updated"] = int(time.time())
         rec["last_stop"] = res.stop_reason
-        rec["last_log"] = tried[-1]["log"] if tried else rec.get("last_log")
 
 
 def print_summary(session: str, tried: list[dict[str, Any]], res: RunResult) -> None:
@@ -1423,7 +1460,10 @@ def print_summary(session: str, tried: list[dict[str, Any]], res: RunResult) -> 
         print(f"[pi-pool] waited {fmt_dur(res.bg_waited_s)} for background jobs after pi stopped")
     if res.bg_left:
         print(f"[pi-pool] warning: background jobs were still pending when pi exited and were killed: {res.bg_left}")
-    print(f"[pi-pool] log={tried[-1]['log'] if tried else '-'}")
+    print(f"[pi-pool] session_file={session_file(session) or '-'}")
+    for t in tried:
+        if t.get("stderr"):
+            print(f"[pi-pool] pi stderr ({t['account']}): {t['stderr']}")
     if res.error:
         print(f"[pi-pool] error: {res.error}")
     if res.returncode not in (0, None) and res.stderr_tail:
@@ -1443,22 +1483,15 @@ def cmd_show(cfg: dict[str, Any], args: list[str]) -> int:
     if not rec:
         print(f"pi-pool: no session {sid}", file=sys.stderr)
         return 1
-    res = RunResult()
-    log = rec.get("last_log")
-    if log and os.path.exists(log):
-        with open(log, encoding="utf-8") as f:
-            for line in f:
-                with contextlib.suppress(ValueError):
-                    ev = json.loads(line)
-                    if isinstance(ev, dict):
-                        absorb(res, ev, progress=False)
     print(f"session {sid}  dir {rec['cwd']}  task: {rec.get('task', '')}")
     for r in rec.get("runs", []):
         print(f"  {clock(r['started'])} {r['account']:<5} {r['elapsed_s']:>5}s stop={r['stop']}"
               + (f"  quota: {r['quota_error'][:80]}" if r.get("quota_error") else "")
-              + (f"  login expired: {r['auth_error'][:80]}" if r.get("auth_error") else ""))
+              + (f"  login expired: {r['auth_error'][:80]}" if r.get("auth_error") else "")
+              + (f"  error: {r['error'][:80]}" if r.get("error") and not (r.get("quota_error") or r.get("auth_error")) else ""))
+    print(f"session file: {session_file(sid) or '(none)'}")
     print("---")
-    print(res.final_text or "(the last run gave no text answer)")
+    print(last_answer(sid) or "(no text answer in the session file)")
     return 0
 
 
@@ -1829,7 +1862,7 @@ def cmd_send(cfg: dict[str, Any], args: list[str], kind: str) -> int:
         os.unlink(pending)
     except FileNotFoundError:
         print(f"pi-pool: {kind} was picked up, but no acknowledgement arrived within {wait:.0f}s; "
-              "check the run's stderr or log", file=sys.stderr)
+              "check the output of the pi-pool process running the session", file=sys.stderr)
         return 1
     print(f"pi-pool: nobody picked the message up within {wait:.0f}s; withdrawn. The session may have ended "
           "or the pi-pool running it is stuck", file=sys.stderr)

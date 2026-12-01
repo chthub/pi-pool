@@ -8,6 +8,7 @@ FAKE_PI_FAIL: comma-separated agent directory names whose accounts return a usag
 FAKE_PI_CALLS: appends {"account","argv","cwd"} at start, then {"account","cmd"} for every command.
 FAKE_PI_DELAY: seconds each tool call takes; abort can interrupt it. Default 0.
 FAKE_PI_DIALOG: if set, opens a confirm dialog at the start of each run and waits for the client.
+FAKE_PI_STDERR: text written to stderr at start, together with one stdout line that is not JSON.
 FAKE_PI_AUTH_FAIL: comma-separated agent directory names whose accounts return an expired-login error.
 FAKE_PI_BG: seconds. Like pi-async-bash, the first run reports one background job (setStatus
   async-bash); after this many seconds the job finishes: the agent is woken (agent_start, async_bash_result,
@@ -217,6 +218,10 @@ def reader():
             dialog_answered.set()
     prompts.put(None)
 
+
+if os.environ.get("FAKE_PI_STDERR"):
+    print(os.environ["FAKE_PI_STDERR"], file=sys.stderr, flush=True)
+    print("not json", flush=True)
 
 log({"argv": sys.argv[1:], "cwd": os.getcwd(),
      "session_env": sorted(v for v in ("CLAUDE_CODE_SESSION_ID", "PI_SESSION_ID",

@@ -18,6 +18,9 @@ Cite repository rules by location (for example "AGENTS.md §4"). pi reads the AG
 - Do not commit or push to git, submit or cancel cluster jobs, or delete or overwrite existing outputs.
 - <Task-specific limits: files that must not change, large files not to load, computations longer than a given time>
 
+## Waiting
+When you have to wait for something (a long command, a cluster job that was already submitted), wait with one background bash call: a loop that checks for the completion marker and exits when it appears. You are notified automatically when it ends, and messages the dispatcher adds in the meantime reach you at once. Do not wrap the wait in a codemode script or a foreground loop that turns it into one long tool call.
+
 ## Acceptance (run these yourself first; the dispatcher will rerun them)
 ```bash
 <commands, with the expected output or pass criteria>

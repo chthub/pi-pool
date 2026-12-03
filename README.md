@@ -46,15 +46,16 @@ pi-pool doctor
 
 Once installed, ask Claude something like "hand this to GPT" or "have pi look into …". The skill loads automatically. Claude then:
 1. writes a task brief to its scratchpad (template: `assets/task_template.md`);
-2. runs `pi-pool run --task-file … --cwd …` in the background;
-3. reads the summary when the run finishes;
+2. starts `pi-pool run --task-file … --cwd …` directly as a Claude Code background Bash task, with no separate waiting script;
+3. reads the summary when `pi-pool run` exits on its own and Claude Code reports completion;
 4. reruns the acceptance commands and reviews the diff itself, and if the result does not pass, sends the failure back with `--session`.
 
 ## Usage
 
 ```bash
 pi-pool run (--prompt TEXT | --task-file FILE) [--account auto|NAME] [--size large|small]
-            [--session ID] [--cwd DIR] [--max-switch N] [--refresh] [-- extra pi args]
+            [--session ID] [--cwd DIR] [--max-switch N] [--remind-after DURATION]
+            [--refresh] [-- extra pi args]
 pi-pool steer SESSION (TEXT | --file FILE) [--now] [--wait S]
 pi-pool followup SESSION (TEXT | --file FILE) [--wait S]
 pi-pool abort SESSION
@@ -132,7 +133,11 @@ Without pi-async-bash, or with a version that does not report this status, pi-po
 
 ## Progress messages
 
-In normal operation stderr gets one progress line per turn, so the dispatching agent does not need to watch the run. One extra line is written only in these cases:
+`pi-pool run` sends one reminder if the task is still running after 1 hour. Use `--remind-after 2h` for a task expected to take longer. The minimum is `10m`; a bare number means seconds, and the accepted suffixes are `s`, `m`, `h`, and `d`. This is elapsed time for the entire dispatch, including account switches and waits for background jobs. It does not cancel the task or repeat the reminder.
+
+The reminder is written to stderr and sent to the dispatching [Claude Code session's inbox](https://code.claude.com/docs/en/cross-session-messaging#the-sessions-inbox-socket) when its socket is available. No monitor or extra Bash task is needed. An unavailable inbox does not affect execution, and the usual completion notification still comes when `pi-pool run` exits.
+
+Stderr also gets one progress line per turn. The following diagnostics are written to stderr only; they do not send messages to Claude Code:
 - nothing has happened for `stall_warn_s` seconds (default 600): how long the run has been quiet and which tool is running, or, while waiting for background jobs, how long it has been waiting;
 - five tool calls in a row have failed;
 - the background-job status has changed.

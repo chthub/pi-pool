@@ -9,7 +9,8 @@ session. All accounts share one session directory, so no context is lost.
 Tasks:
   pi-pool run (--prompt TEXT | --task-file FILE) [--account auto|NAME]
               [--size large|small] [--session ID] [--cwd DIR] [--max-switch N]
-              [--refresh] [-- extra pi args, e.g. --tools read,grep --thinking high]
+              [--remind-after DURATION] [--refresh] [-- extra pi args, e.g. --tools read,grep]
+                              one reminder if still running (default 1h, minimum 10m; not a time limit)
   pi-pool steer SESSION (TEXT | --file FILE) [--now] [--wait S]
                               message a running session; --now aborts the current step first
   pi-pool followup SESSION (TEXT | --file FILE) [--wait S]
@@ -110,6 +111,8 @@ STATE_LOCK = os.path.join(POOL_DIR, "state.lock")
 # Caller session: the session ID each client sets in its shell. Recorded per run, to trace a child back to its parent.
 CALLER_VARS = {"claude": "CLAUDE_CODE_SESSION_ID", "pi": "PI_SESSION_ID",
                "codex": "CODEX_THREAD_ID"}
+CLAUDE_SOCKET_VAR = "CLAUDE_CODE_MESSAGING_SOCKET"
+CLAUDE_TOKEN_VAR = "CLAUDE_CODE_MESSAGING_TOKEN"
 
 DEFAULT_BASE_DIR = "~/.pi/agent"  # pi's default directory; new accounts link settings, extensions and skills from here
 DEFAULT_PROVIDER = "openai-codex"
@@ -118,6 +121,9 @@ DEFAULT_LOW_PCT = 5
 DEFAULT_QUOTA_TTL = 120          # seconds; quota cache lifetime
 DEFAULT_AUTH_COOLDOWN = 7 * 24 * 3600  # seconds; an account with an expired login is skipped until re-login
 DEFAULT_STALL_WARN = 600         # seconds without any event before one stderr notice
+DEFAULT_REMIND_AFTER_S = 3600     # total seconds before the one-shot reminder to the caller
+MIN_REMIND_AFTER_S = 600
+REMINDER_SOCKET_TIMEOUT_S = 1.0
 TOOL_ERROR_WARN = 5              # notice after this many consecutive failed tool calls
 WATCH_TICK_S = 30                # watchdog check interval
 BG_STATUS_KEY = "async-bash"     # status key pi-async-bash uses for background jobs in RPC mode
@@ -1286,6 +1292,54 @@ def fmt_dur(seconds: float) -> str:
     return f"{seconds // 3600}h{seconds % 3600 // 60:02d}m"
 
 
+def remind_after_seconds(value: str | None) -> int:
+    if value is None:
+        return DEFAULT_REMIND_AFTER_S
+    match = re.fullmatch(r"([0-9]{1,10})([smhd]?)", value)
+    if not match:
+        raise SystemExit("pi-pool run: --remind-after needs a duration such as 90m or 2h (bare number: seconds)")
+    amount, unit = match.groups()
+    seconds = int(amount) * {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[unit]
+    if not MIN_REMIND_AFTER_S <= seconds <= threading.TIMEOUT_MAX:
+        raise SystemExit(f"pi-pool run: --remind-after must be at least {fmt_dur(MIN_REMIND_AFTER_S)} "
+                         f"and at most {int(threading.TIMEOUT_MAX)} seconds")
+    return seconds
+
+
+def post_claude_reminder(message: str) -> None:
+    path = os.environ.get(CLAUDE_SOCKET_VAR)
+    if not path:
+        return  # No Claude Code inbox; the reminder is already in stderr.
+    token = os.environ.get(CLAUDE_TOKEN_VAR)
+    frames: list[dict[str, Any]] = [{"type": "auth", "token": token}] if token else []
+    # Claude Code's local inbox takes newline-delimited JSON, with an optional auth frame on Unix.
+    frames.append({"type": "user", "message": {"role": "user", "content": message}})
+    payload = "".join(json.dumps(frame) + "\n" for frame in frames).encode("utf-8")
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.settimeout(REMINDER_SOCKET_TIMEOUT_S)
+            conn.connect(path)
+            conn.sendall(payload)
+    except OSError as exc:
+        progress_line(f"could not send reminder to Claude Code's inbox ({exc.strerror or type(exc).__name__})")
+
+
+def remind_if_running(session: str, after_s: int, done: threading.Event) -> None:
+    if done.wait(after_s):
+        return
+    detail = ""
+    with contextlib.suppress(OSError):
+        running = load_state()["sessions"].get(session, {}).get("running") or {}
+        if running.get("bg_wait_since"):
+            detail = " It is waiting for background jobs."
+    if done.is_set():
+        return
+    message = (f"Session {session} is still running after {fmt_dur(after_s)}.{detail} "
+               "This is a reminder, not a completion or a timeout.")
+    progress_line(message)
+    post_claude_reminder(f"[pi-pool] {message}")
+
+
 NEW_SESSION_NOTE = "creating a new session with that id"
 
 
@@ -1296,8 +1350,8 @@ def run_pi(cfg: dict[str, Any], account: str, session: str, cwd: str, pi_args: l
     if not pi:
         raise SystemExit("pi-pool: pi not found on PATH")
     env = dict(os.environ, PI_CODING_AGENT_DIR=agent_dir(cfg, account))
-    # the child pi does not inherit the caller's session IDs; if it calls pi-pool, only its own PI_SESSION_ID remains
-    for var in (*CALLER_VARS.values(), "PI_SESSION_FILE"):
+    # Keep the caller's session IDs and inbox credentials in pi-pool, out of the child pi environment.
+    for var in (*CALLER_VARS.values(), "PI_SESSION_FILE", CLAUDE_SOCKET_VAR, CLAUDE_TOKEN_VAR):
         env.pop(var, None)
     cmd = [pi, "--mode", "rpc", "--session-dir", SESSION_DIR, "--session-id", session, *pi_args]
     res = RunResult()
@@ -1415,6 +1469,7 @@ def cmd_run(cfg: dict[str, Any], args: list[str]) -> int:
     sid_opt = take(args, "--session")
     cwd_opt = take(args, "--cwd")
     max_switch = int(take(args, "--max-switch", "3") or 3)
+    remind_after = remind_after_seconds(take(args, "--remind-after"))
     refresh = take_flag(args, "--refresh")
     if args:
         raise SystemExit(f"pi-pool run: unknown arguments {' '.join(args)} (put pi arguments after --)")
@@ -1437,10 +1492,16 @@ def cmd_run(cfg: dict[str, Any], args: list[str]) -> int:
     if srec and running_here(srec.get("running")):
         raise SystemExit(f"pi-pool: session {session} is running (pid {srec['running']['pid']}); "
                          "use pi-pool steer / followup to message it")
+    # One timer per dispatch, including any account switches or waits for background jobs.
+    done = threading.Event()
+    reminder = threading.Thread(target=remind_if_running, args=(session, remind_after, done), daemon=True)
+    reminder.start()
     try:
         return run_loop(cfg, session, cwd, message, pi_args, account_opt, size, srec,
                         state, max_switch, refresh)
     finally:
+        done.set()
+        reminder.join(timeout=2 * REMINDER_SOCKET_TIMEOUT_S)
         clear_running(session)
 
 

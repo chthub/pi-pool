@@ -225,7 +225,8 @@ if os.environ.get("FAKE_PI_STDERR"):
 
 log({"argv": sys.argv[1:], "cwd": os.getcwd(),
      "session_env": sorted(v for v in ("CLAUDE_CODE_SESSION_ID", "PI_SESSION_ID",
-                                       "PI_SESSION_FILE", "CODEX_THREAD_ID")
+                                       "PI_SESSION_FILE", "CODEX_THREAD_ID",
+                                       "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN")
                            if v in os.environ)})
 threading.Thread(target=reader, daemon=True).start()
 while True:

@@ -6,6 +6,7 @@ import contextlib
 import io
 import json
 import os
+import socket
 import tempfile
 import threading
 import time
@@ -67,7 +68,8 @@ class PoolCase(unittest.TestCase):
             "FAKE_PI_DELAY": "0", "FAKE_PI_DIALOG": ""})
         self.env.start()
         # the tests themselves may run inside some client's shell; patch.dict restores the environment in tearDown
-        for var in (*pi_pool.CALLER_VARS.values(), "PI_SESSION_FILE"):
+        for var in (*pi_pool.CALLER_VARS.values(), "PI_SESSION_FILE",
+                    pi_pool.CLAUDE_SOCKET_VAR, pi_pool.CLAUDE_TOKEN_VAR):
             os.environ.pop(var, None)
         os.chmod(FAKE_PI, 0o755)
 
@@ -326,7 +328,8 @@ class RunTest(PoolCase):
         self.assertIsNone(srec["runs"][0]["caller"])
 
     def test_caller_session_recorded_and_not_inherited(self):
-        os.environ.update(CLAUDE_CODE_SESSION_ID="claude-parent", PI_SESSION_FILE="/x.jsonl")
+        os.environ.update(CLAUDE_CODE_SESSION_ID="claude-parent", PI_SESSION_FILE="/x.jsonl",
+                          CLAUDE_CODE_MESSAGING_SOCKET="/test.sock", CLAUDE_CODE_MESSAGING_TOKEN="test-token")
         os.environ["FAKE_PI_FAIL"] = "agent-gamma"
         code, _, err = self.run_pool("--prompt", "hi")
         self.assertEqual(code, 0, err)
@@ -383,6 +386,66 @@ class RunTest(PoolCase):
             self.run_pool("--prompt", "hi", "--", "--session-id", "x")
         with self.assertRaises(SystemExit):
             self.run_pool("--prompt", "hi", "--task-file", "/nonexistent")
+
+
+class ReminderTest(PoolCase):
+    def test_default_duration_and_explicit_units(self):
+        for raw, expected in ((None, 3600), ("600", 600), ("600s", 600), ("90m", 5400),
+                              ("2h", 7200), ("1d", 86400)):
+            self.assertEqual(pi_pool.remind_after_seconds(raw), expected)
+
+    def test_rejects_too_short_and_invalid_durations(self):
+        for value in ("0", "9m", "599s", "-1h", "foo", "", "9999999999d"):
+            with self.subTest(value=value), self.assertRaisesRegex(SystemExit, "--remind-after"):
+                self.run_pool("--prompt", "hi", f"--remind-after={value}")
+        self.assertFalse(os.path.exists(self.calls))
+
+    def test_reminds_once_while_child_is_still_waiting_then_finishes(self):
+        path = os.path.join(self.tmp.name, "peer.sock")
+        os.environ.update(CLAUDE_CODE_MESSAGING_SOCKET=path, CLAUDE_CODE_MESSAGING_TOKEN="test-token",
+                          FAKE_PI_BG="3", FAKE_PI_FAIL="agent-gamma")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            listener.bind(path)
+            listener.listen()
+            listener.settimeout(8)
+            with patch.object(pi_pool, "MIN_REMIND_AFTER_S", 1):
+                thread, box = self.run_in_thread("--prompt", "hi", "--remind-after", "1s")
+                try:
+                    conn, _ = listener.accept()
+                    with conn, conn.makefile(encoding="utf-8") as stream:
+                        conn.settimeout(2)
+                        auth, notice = [json.loads(line) for line in stream]
+                    self.assertTrue(thread.is_alive())
+                    self.assertEqual(auth, {"type": "auth", "token": "test-token"})
+                    self.assertEqual(notice["type"], "user")
+                    self.assertEqual(notice["message"]["role"], "user")
+                    sid = next(iter(self.state()["sessions"]))
+                    self.assertIn(f"Session {sid} is still running after 1s", notice["message"]["content"])
+                    self.assertIn("waiting for background jobs", notice["message"]["content"])
+                finally:
+                    thread.join(timeout=8)
+            listener.setblocking(False)
+            with self.assertRaises(BlockingIOError):
+                listener.accept()
+        code, out, err = box["result"]
+        self.assertEqual(code, 0, err)
+        self.assertIn("gamma(quota) → main", out)
+        self.assertEqual(err.count("still running after"), 1)
+
+    def test_completed_run_cancels_pending_reminder(self):
+        with patch.object(pi_pool, "post_claude_reminder") as post:
+            code, _, err = self.run_pool("--prompt", "hi", "--remind-after", "1h")
+        self.assertEqual(code, 0, err)
+        post.assert_not_called()
+
+    def test_no_or_unreachable_inbox_does_not_raise(self):
+        for path in ("", os.path.join(self.tmp.name, "missing.sock")):
+            os.environ[pi_pool.CLAUDE_SOCKET_VAR] = path
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                pi_pool.remind_if_running("test-session", 0, threading.Event())
+            self.assertIn("Session test-session is still running", err.getvalue())
+            self.assertEqual("could not send reminder" in err.getvalue(), bool(path))
 
 
 class RunFilesTest(PoolCase):

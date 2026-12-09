@@ -432,6 +432,35 @@ class ReminderTest(PoolCase):
         self.assertIn("gamma(quota) → main", out)
         self.assertEqual(err.count("still running after"), 1)
 
+    def test_reminder_carries_what_pi_said_before_waiting(self):
+        path = os.path.join(self.tmp.name, "peer.sock")
+        os.environ.update(CLAUDE_CODE_MESSAGING_SOCKET=path, FAKE_PI_BG="3")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            listener.bind(path)
+            listener.listen()
+            listener.settimeout(8)
+            with patch.object(pi_pool, "MIN_REMIND_AFTER_S", 1):
+                thread, box = self.run_in_thread("--prompt", "may I patch the host?", "--remind-after", "1s")
+                try:
+                    conn, _ = listener.accept()
+                    with conn, conn.makefile(encoding="utf-8") as stream:
+                        conn.settimeout(2)
+                        notice = [json.loads(line) for line in stream][-1]
+                finally:
+                    thread.join(timeout=8)
+        text = notice["message"]["content"]
+        self.assertIn("It is waiting for background jobs.", text)
+        self.assertTrue(text.endswith("pi's last message before it started waiting: "
+                                      "done by agent-gamma (last: may I patch the host?)"), text)
+        code, _, err = box["result"]
+        self.assertEqual(code, 0, err)
+
+    def test_stop_excerpt_is_one_line_and_keeps_the_end(self):
+        self.assertEqual(pi_pool.stop_excerpt("a\n\n- b\n  c"), "a - b c")
+        self.assertEqual(pi_pool.stop_excerpt(""), "")
+        text = "x" * 50 + " may I?"
+        self.assertEqual(pi_pool.stop_excerpt(text, limit=10), "…" + text[-10:])
+
     def test_completed_run_cancels_pending_reminder(self):
         with patch.object(pi_pool, "post_claude_reminder") as post:
             code, _, err = self.run_pool("--prompt", "hi", "--remind-after", "1h")
@@ -723,6 +752,15 @@ class BackgroundTest(PoolCase):
         self.assertEqual(self.bg_log(), ["started", "done"])
         self.assertEqual(len(self.commands("prompt")), 1, "the wake-up comes from the extension, not a prompt from pi-pool")
         self.assertIsNone(self.state()["sessions"].popitem()[1]["runs"][0]["bg_killed"])
+
+    def test_stop_message_is_logged_while_waiting(self):
+        os.environ["FAKE_PI_BG"] = "1.3"
+        code, _, err = self.run_pool("--prompt", "may I patch the host?")
+        self.assertEqual(code, 0, err)
+        waiting = err.index("pi stopped; waiting for background jobs before finishing")
+        said = err.index("pi's last message: done by agent-gamma (last: may I patch the host?)")
+        self.assertLess(waiting, said)
+        self.assertLess(said, err.index("background job result delivered"))
 
     def test_ls_and_show_report_the_wait(self):
         os.environ["FAKE_PI_BG"] = "3"

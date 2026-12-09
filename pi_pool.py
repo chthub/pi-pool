@@ -124,6 +124,7 @@ DEFAULT_STALL_WARN = 600         # seconds without any event before one stderr n
 DEFAULT_REMIND_AFTER_S = 3600     # total seconds before the one-shot reminder to the caller
 MIN_REMIND_AFTER_S = 600
 REMINDER_SOCKET_TIMEOUT_S = 1.0
+STOP_EXCERPT_CHARS = 1000        # how much of pi's last message the log and the reminder carry
 TOOL_ERROR_WARN = 5              # notice after this many consecutive failed tool calls
 WATCH_TICK_S = 30                # watchdog check interval
 BG_STATUS_KEY = "async-bash"     # status key pi-async-bash uses for background jobs in RPC mode
@@ -810,6 +811,12 @@ def progress_line(text: str) -> None:
     print(f"[pi-pool {time.strftime('%H:%M:%S')}] {text}", file=sys.stderr, flush=True)
 
 
+def stop_excerpt(text: str, limit: int = STOP_EXCERPT_CHARS) -> str:
+    """pi's last message on one line. A long message keeps its end, where a question usually is."""
+    flat = " ".join(text.split())
+    return flat if len(flat) <= limit else "…" + flat[-limit:]
+
+
 def absorb(res: RunResult, ev: dict[str, Any], progress: bool) -> None:
     t = ev.get("type")
     if t == "message_end":
@@ -938,7 +945,8 @@ class PiRpc:
         self.seq = 0
         self.stop = threading.Event()
         self.bg_status: str | None = None          # background jobs currently reported by async-bash
-        self.bg_published: tuple[Any, ...] = (None, False)  # what state.json last got from publish_bg
+        self.bg_published: tuple[Any, ...] = (None, False, "")  # what state.json last got from publish_bg
+        self.bg_said = ""                          # pi's last message when it stopped to wait for background jobs
         self.bg_at_close: str | None = None        # background jobs still pending when we decided to shut pi down
         self.last_event = time.time()
         self.last_warn = 0.0
@@ -1024,13 +1032,14 @@ class PiRpc:
         if self.waiting_bg:
             self.res.bg_waited_s += time.time() - self.wait_since
         self.waiting_bg = False
+        self.bg_said = ""
         self.publish_bg()
 
     def publish_bg(self) -> None:
         """Put the background-job status into the session's running record, so ls and show can report it.
 
         The caller holds self.lock. Written only on change (a handful of times per run)."""
-        now = (self.bg_status, self.waiting_bg)
+        now = (self.bg_status, self.waiting_bg, self.bg_said)
         if now == self.bg_published:
             return
         self.bg_published = now
@@ -1039,6 +1048,7 @@ class PiRpc:
             if run and run.get("pid") == os.getpid():
                 run["bg"] = self.bg_status
                 run["bg_wait_since"] = int(self.wait_since) if self.waiting_bg else None
+                run["bg_said"] = self.bg_said or None
 
     def failed(self) -> bool:
         return run_failure(self.res) is not None
@@ -1069,6 +1079,11 @@ class PiRpc:
                         self.wait_since = time.time()
                         self.last_warn = time.time()
                         self.note(f"pi stopped; waiting for background jobs before finishing: {self.bg_status}")
+                        # pi may have stopped on a question. The answer is only printed when the run ends,
+                        # and the run cannot end while a background job is pending, so show it now.
+                        self.bg_said = stop_excerpt(self.res.final_text)
+                        if self.bg_said:
+                            self.note(f"pi's last message: {self.bg_said}")
                         self.publish_bg()
                     return
             else:
@@ -1327,15 +1342,19 @@ def post_claude_reminder(message: str) -> None:
 def remind_if_running(session: str, after_s: int, done: threading.Event) -> None:
     if done.wait(after_s):
         return
-    detail = ""
+    detail = said = ""
     with contextlib.suppress(OSError):
         running = load_state()["sessions"].get(session, {}).get("running") or {}
         if running.get("bg_wait_since"):
             detail = " It is waiting for background jobs."
+            said = running.get("bg_said") or ""
     if done.is_set():
         return
     message = (f"Session {session} is still running after {fmt_dur(after_s)}.{detail} "
                "This is a reminder, not a completion or a timeout.")
+    if said:
+        # If pi stopped on a question, the caller has to see it to answer it.
+        message += f" pi's last message before it started waiting: {said}"
     progress_line(message)
     post_claude_reminder(f"[pi-pool] {message}")
 
@@ -1606,7 +1625,7 @@ def mark_running(session: str, cwd: str, message: str, account: str) -> None:
     with locked_state() as st:
         rec = st["sessions"].setdefault(session, new_record(cwd, message))
         rec["running"] = {"pid": os.getpid(), "host": socket.gethostname(), "account": account,
-                          "since": int(time.time()), "bg": None, "bg_wait_since": None}
+                          "since": int(time.time()), "bg": None, "bg_wait_since": None, "bg_said": None}
         rec["updated"] = int(time.time())
 
 

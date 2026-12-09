@@ -817,6 +817,14 @@ def stop_excerpt(text: str, limit: int = STOP_EXCERPT_CHARS) -> str:
     return flat if len(flat) <= limit else "…" + flat[-limit:]
 
 
+def asks_question(text: str) -> bool:
+    """True if the text has a question mark outside code spans and URLs.
+
+    It errs towards True: a needless notice costs the caller one glance, a missed question costs hours."""
+    plain = re.sub(r"`[^`]*`|https?://\S+", " ", text)
+    return "?" in plain or "？" in plain
+
+
 def absorb(res: RunResult, ev: dict[str, Any], progress: bool) -> None:
     t = ev.get("type")
     if t == "message_end":
@@ -947,6 +955,7 @@ class PiRpc:
         self.bg_status: str | None = None          # background jobs currently reported by async-bash
         self.bg_published: tuple[Any, ...] = (None, False, "")  # what state.json last got from publish_bg
         self.bg_said = ""                          # pi's last message when it stopped to wait for background jobs
+        self.question_sent = ""                    # the last such message the caller was notified about
         self.bg_at_close: str | None = None        # background jobs still pending when we decided to shut pi down
         self.last_event = time.time()
         self.last_warn = 0.0
@@ -1035,6 +1044,23 @@ class PiRpc:
         self.bg_said = ""
         self.publish_bg()
 
+    def notify_question(self) -> None:
+        """pi's last message has a question mark and a background job is pending: tell the caller now.
+
+        Waiting does not answer a question, and the timed reminder may be hours away. One notice per
+        message. The caller holds self.lock."""
+        if not self.bg_said or self.bg_said == self.question_sent or not asks_question(self.res.final_text):
+            return
+        self.question_sent = self.bg_said
+        self.note("that message has a question mark: pi may be waiting for a reply, not only for the jobs; "
+                  "reply with pi-pool steer or followup")
+        message = (f"Session {self.session} may be waiting for your reply. pi stopped while a background job is "
+                   "still pending, and its last message has a question mark. That message is printed only when "
+                   "the run ends, and the run does not end while the job is pending. To reply, use pi-pool steer "
+                   f"or followup. pi's last message: {self.bg_said}")
+        # sent from a thread: the inbox socket may take up to its timeout, and the lock is held here
+        threading.Thread(target=post_claude_reminder, args=(f"[pi-pool] {message}",), daemon=True).start()
+
     def publish_bg(self) -> None:
         """Put the background-job status into the session's running record, so ls and show can report it.
 
@@ -1085,6 +1111,7 @@ class PiRpc:
                         if self.bg_said:
                             self.note(f"pi's last message: {self.bg_said}")
                         self.publish_bg()
+                        self.notify_question()
                     return
             else:
                 # quota or login failure: put --now messages back in the inbox for the run on the next account

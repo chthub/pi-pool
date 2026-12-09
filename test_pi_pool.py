@@ -440,7 +440,7 @@ class ReminderTest(PoolCase):
             listener.listen()
             listener.settimeout(8)
             with patch.object(pi_pool, "MIN_REMIND_AFTER_S", 1):
-                thread, box = self.run_in_thread("--prompt", "may I patch the host?", "--remind-after", "1s")
+                thread, box = self.run_in_thread("--prompt", "patch the host", "--remind-after", "1s")
                 try:
                     conn, _ = listener.accept()
                     with conn, conn.makefile(encoding="utf-8") as stream:
@@ -451,9 +451,46 @@ class ReminderTest(PoolCase):
         text = notice["message"]["content"]
         self.assertIn("It is waiting for background jobs.", text)
         self.assertTrue(text.endswith("pi's last message before it started waiting: "
-                                      "done by agent-gamma (last: may I patch the host?)"), text)
+                                      "done by agent-gamma (last: patch the host)"), text)
         code, _, err = box["result"]
         self.assertEqual(code, 0, err)
+        self.assertNotIn("has a question mark", err)
+
+    def test_question_is_sent_as_soon_as_pi_stops(self):
+        path = os.path.join(self.tmp.name, "peer.sock")
+        os.environ.update(CLAUDE_CODE_MESSAGING_SOCKET=path, FAKE_PI_BG="3")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            listener.bind(path)
+            listener.listen()
+            listener.settimeout(8)
+            thread, box = self.run_in_thread("--prompt", "may I patch the host?")  # the timed reminder is 1 hour away
+            try:
+                conn, _ = listener.accept()
+                bg_at_notice = [c["bg"] for c in self.call_log() if "bg" in c]
+                with conn, conn.makefile(encoding="utf-8") as stream:
+                    conn.settimeout(2)
+                    notice = [json.loads(line) for line in stream][-1]
+            finally:
+                thread.join(timeout=8)
+            listener.setblocking(False)
+            with self.assertRaises(BlockingIOError):
+                listener.accept()
+        self.assertEqual(bg_at_notice, ["started"], "sent when pi stops, not when the background job ends")
+        text = notice["message"]["content"]
+        sid = next(iter(self.state()["sessions"]))
+        self.assertTrue(text.startswith(f"[pi-pool] Session {sid} may be waiting for your reply."), text)
+        self.assertIn("pi-pool steer or followup", text)
+        self.assertTrue(text.endswith("pi's last message: done by agent-gamma (last: may I patch the host?)"), text)
+        code, _, err = box["result"]
+        self.assertEqual(code, 0, err)
+        self.assertEqual(err.count("that message has a question mark"), 1)
+
+    def test_question_mark_in_a_url_or_inline_code_is_not_a_question(self):
+        for text in ("Shall I patch it?", "要不要打补丁？", "done.\n\nOK to continue?"):
+            self.assertTrue(pi_pool.asks_question(text), text)
+        for text in ("", "all done", "see https://example.com/a?b=1 for details", "fixed `card.Pile?.Type` in the mod",
+                     "ran:\n```\nls file?.txt\n```\ndone"):
+            self.assertFalse(pi_pool.asks_question(text), text)
 
     def test_stop_excerpt_is_one_line_and_keeps_the_end(self):
         self.assertEqual(pi_pool.stop_excerpt("a\n\n- b\n  c"), "a - b c")
@@ -759,8 +796,17 @@ class BackgroundTest(PoolCase):
         self.assertEqual(code, 0, err)
         waiting = err.index("pi stopped; waiting for background jobs before finishing")
         said = err.index("pi's last message: done by agent-gamma (last: may I patch the host?)")
+        flagged = err.index("that message has a question mark")
         self.assertLess(waiting, said)
-        self.assertLess(said, err.index("background job result delivered"))
+        self.assertLess(said, flagged)
+        self.assertLess(flagged, err.index("background job result delivered"))
+
+    def test_stop_message_without_a_question_mark_is_not_flagged(self):
+        os.environ["FAKE_PI_BG"] = "1.3"
+        code, _, err = self.run_pool("--prompt", "patch the host")
+        self.assertEqual(code, 0, err)
+        self.assertIn("pi's last message: done by agent-gamma (last: patch the host)", err)
+        self.assertNotIn("question mark", err)
 
     def test_ls_and_show_report_the_wait(self):
         os.environ["FAKE_PI_BG"] = "3"

@@ -139,6 +139,8 @@ The reminder is written to stderr and sent to the dispatching [Claude Code sessi
 
 When pi stops while a background job is still pending, the run stays open and pi's answer is not printed yet. If that answer was a question, nobody would see it. So `pi-pool run` writes pi's last message to stderr at that point (`pi's last message: …`, on one line, the last 1,000 characters if it is longer), and the reminder carries the same text.
 
+If that message has a question mark, `pi-pool run` also sends it to the Claude Code session's inbox at once, without waiting for the reminder time. Question marks inside code spans and URLs do not count, and each message is sent once. The check is deliberately simple: a notice that was not needed costs one glance, while a question nobody sees can leave the task idle for hours.
+
 Stderr also gets one progress line per turn. The following diagnostics are written to stderr only; they do not send messages to Claude Code:
 - nothing has happened for `stall_warn_s` seconds (default 600): how long the run has been quiet and which tool is running, or, while waiting for background jobs, how long it has been waiting;
 - five tool calls in a row have failed;
